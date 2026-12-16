@@ -23,3 +23,27 @@ Response body:
   "status": "NORMAL",
   "activeFault": null
 }
+Rules for `step` and Thresholds:
+- `step` resets to `0` whenever `faultMode` changes and increments by `1` each second so faults ramp up from the moment injected.
+- `NORMAL`: batteryTempC < 48, motorTempC < 72, voltageV > 21.4
+- `WARNING`: batteryTempC 48–56 OR motorTempC 72–85 OR voltageV 20.4–21.4
+- `CRITICAL`: batteryTempC > 56 OR motorTempC > 85 OR voltageV < 20.4
+
+### 2. AgentDiagnosis (POST `/api/diagnose`)
+Request body: `TelemetrySnapshot` + `{ "recentHistory": TelemetrySnapshot[] }`
+Response body:
+```json
+{
+  "severity": "WARNING",
+  "headline": "Front-Right Motor Bearing Drag Detected",
+  "plainEnglishExplanation": "Motor temperature is climbing rapidly alongside elevated current draw, indicating mechanical friction.",
+  "estimatedMinutesToFailure": 3.5,
+  "recommendedAction": "Abort hover pattern and initiate controlled landing within 2 minutes; inspect motor #2 bearings before next sortie.",
+  "toolsInvoked": ["get_component_specs", "create_maintenance_ticket"],
+  "ticket": {
+    "ticketId": "VS-1042",
+    "component": "Brushless Motor #2 (2306 2450KV)",
+    "priority": "HIGH",
+    "checklist": ["Check rotor spin resistance by hand", "Inspect motor bell for debris", "Verify ESC phase resistance"]
+  }
+}
