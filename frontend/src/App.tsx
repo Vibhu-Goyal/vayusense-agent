@@ -1,3 +1,4 @@
+import { useCallback } from 'react'
 import { AgentPanel } from './components/AgentPanel'
 import { StatusBanner } from './components/StatusBanner'
 import { TelemetryGrid } from './components/TelemetryGrid'
@@ -6,14 +7,24 @@ import { HISTORY_LENGTH, TICK_MS, useTelemetry } from './hooks/useTelemetry'
 
 function App() {
   const { history, latest, faultMode, setFaultMode, source, linkError } = useTelemetry()
-  const { diagnosis, reanalyze, qa, askQuestion } = useAgent(latest, history)
+  const { diagnosis, reanalyze, reset, qa, askQuestion } = useAgent(latest, history)
+
+  // "Normal Flight" always returns the agent panel to standby — even if the
+  // mode was already NORMAL (e.g. to dismiss a manual health check).
+  const handleFaultModeChange = useCallback<typeof setFaultMode>(
+    (mode) => {
+      setFaultMode(mode)
+      if (mode === 'NORMAL') reset()
+    },
+    [setFaultMode, reset],
+  )
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-surface text-slate-200">
       <StatusBanner
         latest={latest}
         faultMode={faultMode}
-        onFaultModeChange={setFaultMode}
+        onFaultModeChange={handleFaultModeChange}
         source={source}
         linkError={linkError}
       />
@@ -41,6 +52,7 @@ function App() {
             qa={qa}
             onAsk={askQuestion}
             ready={latest !== null}
+            status={latest?.status ?? 'NORMAL'}
           />
         </div>
       </main>

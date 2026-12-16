@@ -10,8 +10,12 @@ import { statusRank, type TelemetrySnapshot } from '../lib/mockTelemetry'
 
 /** Ticks sent to /api/diagnose as recentHistory. */
 export const AGENT_HISTORY = 10
-/** Consecutive NORMAL ticks required before a new escalation can re-trigger. */
-const SETTLE_TICKS = 5
+/**
+ * Consecutive NORMAL ticks that count as "back to NORMAL": the agent panel
+ * auto-clears and a new escalation can re-trigger diagnosis. Debounces noise
+ * flickering around a threshold.
+ */
+const SETTLE_TICKS = 3
 
 export interface DiagnosisState {
   data: AgentDiagnosis | null
@@ -33,16 +37,18 @@ export interface QaExchange {
   source: AgentSource | null
 }
 
+const EMPTY_DIAGNOSIS: DiagnosisState = {
+  data: null,
+  loading: false,
+  source: null,
+  error: null,
+  trigger: null,
+  pendingTrigger: null,
+  receivedAt: null,
+}
+
 export function useAgent(latest: TelemetrySnapshot | null, history: TelemetrySnapshot[]) {
-  const [diagnosis, setDiagnosis] = useState<DiagnosisState>({
-    data: null,
-    loading: false,
-    source: null,
-    error: null,
-    trigger: null,
-    pendingTrigger: null,
-    receivedAt: null,
-  })
+  const [diagnosis, setDiagnosis] = useState<DiagnosisState>(EMPTY_DIAGNOSIS)
   const [qa, setQa] = useState<QaExchange | null>(null)
 
   // Latest telemetry in refs so callbacks stay stable.
@@ -82,6 +88,19 @@ export function useAgent(latest: TelemetrySnapshot | null, history: TelemetrySna
       })
   }, [])
 
+  /**
+   * Return the panel to standby: cancel in-flight agent calls and clear the
+   * diagnosis, ticket and Q&A. Escalation tracking (`peak`) is deliberately
+   * kept, so readings still cooling down after a fault don't immediately
+   * re-trigger a diagnosis.
+   */
+  const reset = useCallback(() => {
+    diagAbort.current?.abort()
+    askAbort.current?.abort()
+    setDiagnosis(EMPTY_DIAGNOSIS)
+    setQa(null)
+  }, [])
+
   // --- Automatic trigger on status escalation ------------------------------
   // `peak` is the highest status seen since telemetry last settled to NORMAL,
   // so noise flickering around a threshold doesn't spam the agent.
@@ -98,7 +117,11 @@ export function useAgent(latest: TelemetrySnapshot | null, history: TelemetrySna
 
     if (rank === 0) {
       normalStreakRef.current += 1
-      if (normalStreakRef.current >= SETTLE_TICKS) peakRef.current = 0
+      // Settled back to NORMAL after an escalation → clear the fault UI.
+      if (normalStreakRef.current >= SETTLE_TICKS && peakRef.current > 0) {
+        peakRef.current = 0
+        reset()
+      }
       return
     }
     normalStreakRef.current = 0
@@ -106,7 +129,7 @@ export function useAgent(latest: TelemetrySnapshot | null, history: TelemetrySna
       peakRef.current = rank
       runDiagnosis(`${prev} → ${status}`)
     }
-  }, [latest, runDiagnosis])
+  }, [latest, runDiagnosis, reset])
 
   const reanalyze = useCallback(() => runDiagnosis('Manual re-analysis'), [runDiagnosis])
 
@@ -139,5 +162,5 @@ export function useAgent(latest: TelemetrySnapshot | null, history: TelemetrySna
     [],
   )
 
-  return { diagnosis, reanalyze, qa, askQuestion }
+  return { diagnosis, reanalyze, reset, qa, askQuestion }
 }

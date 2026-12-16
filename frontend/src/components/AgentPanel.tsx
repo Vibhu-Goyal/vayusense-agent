@@ -7,7 +7,6 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
-  Sparkles,
   Timer,
   TriangleAlert,
   Wrench,
@@ -31,6 +30,8 @@ interface AgentPanelProps {
   onAsk: (question: string) => void
   /** Telemetry has arrived (agent calls need a snapshot). */
   ready: boolean
+  /** Live overall status, used to word the standby card. */
+  status: HealthStatus
 }
 
 const PRESET_QUESTIONS = ['Can we finish 3 mins of survey?', 'Safe to return-to-home?']
@@ -188,7 +189,7 @@ function TicketCard({ ticket }: { ticket: MaintenanceTicket }) {
 // Panel
 // ---------------------------------------------------------------------------
 
-export function AgentPanel({ diagnosis, onReanalyze, qa, onAsk, ready }: AgentPanelProps) {
+export function AgentPanel({ diagnosis, onReanalyze, qa, onAsk, ready, status }: AgentPanelProps) {
   const [draft, setDraft] = useState('')
   const d = diagnosis.data
 
@@ -235,16 +236,7 @@ export function AgentPanel({ diagnosis, onReanalyze, qa, onAsk, ready }: AgentPa
           </div>
         )}
 
-        {!d && !diagnosis.loading && (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-slate-500">
-            <Sparkles className="size-8 text-slate-600" />
-            <div className="text-sm text-slate-400">Agent standing by</div>
-            <div className="max-w-xs text-xs">
-              Diagnosis runs automatically when status escalates to WARNING or CRITICAL. Inject a fault above, or press
-              Re-analyze.
-            </div>
-          </div>
-        )}
+        {!d && !diagnosis.loading && <StandbyCard status={status} />}
 
         {d && (
           <div className={`space-y-2.5 transition-opacity ${diagnosis.loading ? 'opacity-40' : ''}`}>
@@ -364,5 +356,43 @@ function VerdictPill({ verdict }: { verdict: AnswerVerdict }) {
       <Icon className="size-3" strokeWidth={2.5} />
       {label}
     </span>
+  )
+}
+
+function StandbyCard({ status }: { status: HealthStatus }) {
+  // After "Normal Flight" the fault is gone but readings take a few seconds to
+  // cool back under threshold — don't claim "nominal" until they have.
+  const settling = status !== 'NORMAL'
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+      <div
+        className={`grid size-14 place-items-center rounded-full ring-1 ${
+          settling ? 'bg-amber-400/10 ring-amber-400/40' : 'bg-emerald-500/10 ring-emerald-500/40'
+        }`}
+      >
+        {settling ? (
+          <LoaderCircle className="size-7 animate-spin text-amber-300" />
+        ) : (
+          <ShieldCheck className="size-7 text-emerald-300" />
+        )}
+      </div>
+      <div>
+        <div className={`text-base font-semibold ${settling ? 'text-amber-100' : 'text-emerald-100'}`}>
+          {settling ? 'Returning to Normal' : 'All Systems Nominal'}
+        </div>
+        <div className="mt-0.5 flex items-center justify-center gap-1.5 font-mono text-[11px] uppercase tracking-widest text-slate-400">
+          <span className="relative flex size-2">
+            <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-60" />
+            <span className="relative inline-flex size-2 rounded-full bg-emerald-400" />
+          </span>
+          Monitoring Live Telemetry
+        </div>
+      </div>
+      <p className="max-w-xs text-xs leading-snug text-slate-500">
+        {settling
+          ? `Fault cleared — readings are still ${status} while components cool. The panel stays in standby; press Re-analyze for a fresh assessment.`
+          : 'Diagnosis runs automatically if status escalates to WARNING or CRITICAL. Press Re-analyze any time for an on-demand health check.'}
+      </p>
+    </div>
   )
 }
