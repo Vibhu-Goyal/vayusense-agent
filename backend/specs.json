@@ -30,8 +30,8 @@
       "nominalHover": 42.0,
       "warningAbove": 48.0,
       "maxContinuous": 58.0,
-      "criticalAbove": 58.0,
-      "notes": "Above 58C sustained, LiPo electrolyte breakdown and swelling accelerate; thermal runaway risk rises sharply past 60C"
+      "criticalAbove": 56.0,
+      "notes": "Contract thresholds: WARNING 48-56C, CRITICAL >56C (2C margin below the 58C max continuous rating); thermal runaway risk rises sharply past 60C"
     }
   },
   "motors": {
@@ -42,7 +42,7 @@
     "currentThresholds": {
       "warningAboveA": 19.0,
       "criticalAboveA": 23.0,
-      "notes": "Total hover current across all four motors; sustained rise at constant attitude implies mechanical drag (bearing wear, debris, bent shaft)"
+      "notes": "Advisory only (not used for status classification per the shared contract). Total hover current across all four motors; sustained rise at constant attitude implies mechanical drag (bearing wear, debris, bent shaft)"
     },
     "temperatureC": {
       "nominalMin": 55.0,

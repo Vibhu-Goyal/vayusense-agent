@@ -69,14 +69,12 @@ def _apply_fault(values: dict[str, float], fault_mode: str, progress: float, spe
 
 
 def classify(snapshot: dict[str, Any], specs: dict[str, Any] | None = None) -> str:
-    """Return the worst status across all monitored channels."""
+    """Return the worst status per the CLAUDE.md contract (temps + voltage only)."""
     specs = specs or load_specs()
     batt, motor = specs["battery"], specs["motors"]
     checks = [
         (snapshot["motorTempC"] > motor["temperatureC"]["criticalAbove"], "CRITICAL"),
         (snapshot["motorTempC"] > motor["temperatureC"]["warningAbove"], "WARNING"),
-        (snapshot["currentA"] > motor["currentThresholds"]["criticalAboveA"], "CRITICAL"),
-        (snapshot["currentA"] > motor["currentThresholds"]["warningAboveA"], "WARNING"),
         (snapshot["batteryTempC"] > batt["temperatureC"]["criticalAbove"], "CRITICAL"),
         (snapshot["batteryTempC"] > batt["temperatureC"]["warningAbove"], "WARNING"),
         (snapshot["voltageV"] < batt["voltageThresholds"]["criticalBelowV"], "CRITICAL"),
