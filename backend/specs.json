@@ -1,0 +1,67 @@
+{
+  "aircraft": {
+    "name": "VayuSense Reference Inspection Quad",
+    "class": "Inspection quadcopter",
+    "motorCount": 4,
+    "takeoffMassKg": 2.4,
+    "defaultFlightPhase": "INSPECTION_HOVER"
+  },
+  "battery": {
+    "chemistry": "LiPo",
+    "configuration": "6S1P",
+    "cellCount": 6,
+    "capacityMah": 6000,
+    "nominalVoltageV": 22.2,
+    "fullChargeVoltageV": 25.2,
+    "storageVoltageV": 22.8,
+    "nominalHoverVoltageV": 22.8,
+    "internalResistanceOhm": 0.042,
+    "continuousDischargeC": 25,
+    "maxContinuousCurrentA": 150,
+    "voltageThresholds": {
+      "warningBelowV": 21.4,
+      "criticalBelowV": 20.4,
+      "absoluteMinimumV": 19.8,
+      "notes": "21.4V = 3.57 V/cell under load (land soon); 20.4V = 3.40 V/cell (land immediately); 19.8V = 3.30 V/cell (cell damage risk)"
+    },
+    "temperatureC": {
+      "nominalHoverMin": 38.0,
+      "nominalHoverMax": 45.0,
+      "nominalHover": 42.0,
+      "warningAbove": 48.0,
+      "maxContinuous": 58.0,
+      "criticalAbove": 58.0,
+      "notes": "Above 58C sustained, LiPo electrolyte breakdown and swelling accelerate; thermal runaway risk rises sharply past 60C"
+    }
+  },
+  "motors": {
+    "model": "2306 brushless outrunner",
+    "statorSize": "23x06 mm",
+    "kv": 1700,
+    "nominalHoverCurrentA": 14.0,
+    "currentThresholds": {
+      "warningAboveA": 19.0,
+      "criticalAboveA": 23.0,
+      "notes": "Total hover current across all four motors; sustained rise at constant attitude implies mechanical drag (bearing wear, debris, bent shaft)"
+    },
+    "temperatureC": {
+      "nominalMin": 55.0,
+      "nominalMax": 68.0,
+      "nominalHover": 61.5,
+      "warningAbove": 72.0,
+      "criticalAbove": 85.0,
+      "notes": "85C = onset of N52 magnet thermal demagnetization and enamel winding insulation stress"
+    }
+  },
+  "simulation": {
+    "baseTimestamp": 1734350400,
+    "tickIntervalS": 1,
+    "faultRampSteps": 40,
+    "noiseSigma": {
+      "batteryTempC": 0.12,
+      "motorTempC": 0.25,
+      "voltageV": 0.025,
+      "currentA": 0.3
+    }
+  }
+}
