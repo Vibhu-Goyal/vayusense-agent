@@ -9,6 +9,7 @@ Requires a Modal secret named "anthropic-secret" containing ANTHROPIC_API_KEY:
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,7 +19,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
+import agent
 from agent import answer_operator_question, diagnose_telemetry
+from horizon import build_rollout_params, simulate_rollout, summarize
 from simulator import generate_tick
 
 HERE = Path(__file__).parent
@@ -27,12 +30,37 @@ image = (
     modal.Image.debian_slim(python_version="3.13")
     .uv_pip_install("anthropic>=2.21.0", "fastapi[standard]>=0.168.1", "pydantic>=2.14.4")
     .add_local_file(HERE / "specs.json", "/root/specs.json")
-    .add_local_python_source("simulator", "agent")
+    .add_local_python_source("simulator", "horizon", "agent")
 )
 
 app = modal.App("vayusense-backend", image=image)
 
 FaultMode = Literal["NORMAL", "MOTOR_BEARING_DRAG", "BATTERY_THERMAL_SAG"]
+
+
+# --------------------------------------------------------------------------- Monte Carlo fan-out
+
+
+@app.function(cpu=1.0, timeout=60, scaledown_window=300)
+def run_monte_carlo_rollout(params: dict) -> dict:
+    """One 120-step randomized rollout from the live snapshot (runs in its own Modal container)."""
+    return simulate_rollout(params)
+
+
+def run_parallel_horizon(
+    snapshot: dict, num_rollouts: int = 48, history: list[dict] | None = None
+) -> dict:
+    """Fan out num_rollouts rollouts concurrently with .map() on Modal; local loop elsewhere."""
+    params = build_rollout_params(snapshot, history or [], num_rollouts)
+    start = time.perf_counter()
+    if modal.is_local():
+        results, backend = [simulate_rollout(p) for p in params], "local"
+    else:
+        results, backend = list(run_monte_carlo_rollout.map(params)), "modal"
+    return summarize(results, time.perf_counter() - start, backend)
+
+
+agent.register_horizon_runner(run_parallel_horizon)
 
 
 # --------------------------------------------------------------------------- request models
@@ -109,6 +137,18 @@ def diagnose(req: DiagnoseRequest) -> dict[str, Any]:
         return diagnose_telemetry(snapshot, history)
     except (anthropic.APIError, RuntimeError, ValueError) as e:
         raise _anthropic_error(e) from e
+
+
+class HorizonRequest(TelemetrySnapshot):
+    recentHistory: list[TelemetrySnapshot] = Field(default_factory=list)
+    numRollouts: int = Field(48, ge=1, le=256)
+
+
+@web_app.post("/api/horizon")
+def horizon(req: HorizonRequest) -> dict[str, Any]:
+    """Debug/demo endpoint: run the Monte Carlo fan-out directly, without Claude."""
+    snapshot = req.model_dump(exclude={"recentHistory", "numRollouts"})
+    return run_parallel_horizon(snapshot, req.numRollouts, [h.model_dump() for h in req.recentHistory])
 
 
 @web_app.post("/api/ask")
