@@ -9,16 +9,34 @@ from __future__ import annotations
 import json
 import random
 from functools import lru_cache
-from typing import Any
+from typing import Any, Callable
 
 import anthropic
 
+from horizon import run_local_horizon
 from simulator import load_specs
 
 DIAGNOSIS_MODEL_PREFERRED = "claude-sonnet-5-5"
 QA_MODEL_PREFERRED = "claude-haiku-5-5"
 MAX_AGENT_TURNS = 8
 HISTORY_WINDOW = 12  # most recent snapshots sent to Claude
+NUM_ROLLOUTS = 48
+
+# modal_app registers its Modal fan-out here at import time; standalone runs use the local loop.
+HorizonRunner = Callable[..., dict[str, Any]]
+_horizon_runner: HorizonRunner | None = None
+
+
+def register_horizon_runner(runner: HorizonRunner) -> None:
+    global _horizon_runner
+    _horizon_runner = runner
+
+
+def simulate_failure_horizon(snapshot: dict[str, Any], history: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run NUM_ROLLOUTS Monte Carlo rollouts (Modal fan-out when available) from the live snapshot."""
+    if _horizon_runner is not None:
+        return _horizon_runner(snapshot, num_rollouts=NUM_ROLLOUTS, history=history)
+    return run_local_horizon(snapshot, history, NUM_ROLLOUTS)
 
 PRIORITIES = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 SEVERITIES = ["NORMAL", "WARNING", "CRITICAL"]
@@ -85,11 +103,13 @@ def create_maintenance_ticket(component: str, priority: str, fault_summary: str)
     }
 
 
-TOOL_IMPLS = {
-    "get_component_specs": lambda args: get_component_specs(args["component_type"]),
-    "create_maintenance_ticket": lambda args: create_maintenance_ticket(
+# Each impl gets (tool args, diagnosis context with the live snapshot + history).
+TOOL_IMPLS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
+    "get_component_specs": lambda args, ctx: get_component_specs(args["component_type"]),
+    "create_maintenance_ticket": lambda args, ctx: create_maintenance_ticket(
         args["component"], args["priority"], args["fault_summary"]
     ),
+    "simulate_failure_horizon": lambda args, ctx: simulate_failure_horizon(ctx["snapshot"], ctx["history"]),
 }
 
 TOOLS = [
@@ -132,6 +152,19 @@ TOOLS = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "simulate_failure_horizon",
+        "description": (
+            "Run 48 parallel Monte Carlo rollouts (one per serverless worker) that project the live telemetry "
+            "120 seconds forward under randomized ambient temperature, wind load and resistance drift. Returns "
+            "failureProbability (fraction of rollouts crossing a CRITICAL threshold within 120 s), "
+            "p10MinutesToFailure (pessimistic: 10% of rollouts fail by then), medianMinutesToFailure, "
+            "dominantFailureChannel and rolloutsRun. Percentiles are null when too few rollouts failed to reach "
+            "them. Uses the current snapshot and history automatically; takes no arguments."
+        ),
+        "strict": True,
+        "input_schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    },
 ]
 
 # What Claude writes itself. toolsInvoked and ticket are filled in from the real
@@ -159,21 +192,25 @@ the telemetry against those thresholds. Use the recent history to judge trend an
 WARNING (batteryTempC 48-56, motorTempC 72-85, voltageV 20.4-21.4), CRITICAL (batteryTempC > 56, motorTempC > 85, \
 voltageV < 20.4). Use the worst channel. Rising current at constant hover with rising motor temperature points to \
 mechanical drag (bearing wear, debris); rising battery temperature with collapsing voltage points to a degrading cell.
-3. If severity is WARNING or CRITICAL, call create_maintenance_ticket exactly once (priority HIGH for WARNING, \
-CRITICAL for CRITICAL unless the trend justifies otherwise).
+3. If severity is WARNING or CRITICAL, call simulate_failure_horizon exactly once, and call \
+create_maintenance_ticket exactly once (priority HIGH for WARNING, CRITICAL for CRITICAL unless the trend justifies \
+otherwise). These two calls are independent, so make them in the same turn.
 4. Finish with the diagnosis JSON. Write for a pilot, not an engineer: a short headline, a 1-2 sentence plain-English \
-explanation, a concrete recommended action with a time window. Estimate minutes until a CRITICAL threshold is crossed \
-(or until damage, if already CRITICAL) by extrapolating the trend; telemetry ticks are 1 second apart. Use null when \
-NORMAL with no adverse trend."""
+explanation, a concrete recommended action with a time window. When you ran simulate_failure_horizon, the explanation \
+must cite its empirical result in plain words (e.g. "In 48 simulated flights, 46 hit the 85°C limit, typically within \
+about 40 seconds"), and estimatedMinutesToFailure must be its medianMinutesToFailure (or p10MinutesToFailure if the \
+median is null; null if both are null). Without a simulation, extrapolate the trend from the history (ticks are \
+1 second apart), or use null when NORMAL with no adverse trend."""
 
 
-def _run_tool(name: str, args: dict[str, Any]) -> tuple[str, bool]:
-    try:
-        return json.dumps(TOOL_IMPLS[name](args)), False
-    except KeyError:
+def _run_tool(name: str, args: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, bool]:
+    impl = TOOL_IMPLS.get(name)
+    if impl is None:
         return f"Unknown tool {name!r}", True
-    except (ValueError, TypeError) as e:
-        return str(e), True
+    try:
+        return json.dumps(impl(args, ctx)), False
+    except (ValueError, TypeError, KeyError) as e:
+        return f"{type(e).__name__}: {e}", True
 
 
 def diagnose_telemetry(snapshot: dict[str, Any], recent_history: list[dict[str, Any]]) -> dict[str, Any]:
@@ -193,8 +230,11 @@ def diagnose_telemetry(snapshot: dict[str, Any], recent_history: list[dict[str, 
         }
     ]
 
+    ctx = {"snapshot": snapshot, "history": history}
     tools_invoked: list[str] = []
     ticket: dict[str, Any] | None = None
+    horizon: dict[str, Any] | None = None
+    nudged = False
 
     for _ in range(MAX_AGENT_TURNS):
         response = client.beta.messages.create(
@@ -219,6 +259,21 @@ def diagnose_telemetry(snapshot: dict[str, Any], recent_history: list[dict[str, 
             if text is None:
                 raise RuntimeError(f"No diagnosis text returned (stop_reason={response.stop_reason})")
             diagnosis = json.loads(text)
+            needs_horizon = snapshot.get("status") != "NORMAL" or diagnosis["severity"] != "NORMAL"
+            if needs_horizon and horizon is None and not nudged:
+                # Every WARNING/CRITICAL diagnosis must be grounded in the Monte Carlo horizon.
+                nudged = True
+                messages.append({"role": "assistant", "content": response.content})
+                messages.append({
+                    "role": "user",
+                    "content": "This is a WARNING/CRITICAL case: call simulate_failure_horizon (and "
+                    "create_maintenance_ticket if you haven't), then give the final diagnosis citing the result.",
+                })
+                continue
+            if horizon is not None:
+                empirical = horizon.get("medianMinutesToFailure") or horizon.get("p10MinutesToFailure")
+                if empirical is not None:
+                    diagnosis["estimatedMinutesToFailure"] = empirical
             diagnosis["toolsInvoked"] = tools_invoked
             diagnosis["ticket"] = ticket
             return diagnosis
@@ -228,9 +283,11 @@ def diagnose_telemetry(snapshot: dict[str, Any], recent_history: list[dict[str, 
         for block in tool_uses:
             if block.name not in tools_invoked:  # unique names, in first-call order
                 tools_invoked.append(block.name)
-            content, is_error = _run_tool(block.name, block.input)
-            if block.name == "create_maintenance_ticket" and not is_error:
+            content, is_error = _run_tool(block.name, block.input, ctx)
+            if not is_error and block.name == "create_maintenance_ticket":
                 ticket = json.loads(content)
+            if not is_error and block.name == "simulate_failure_horizon":
+                horizon = json.loads(content)
             results.append({"type": "tool_result", "tool_use_id": block.id, "content": content, "is_error": is_error})
         messages.append({"role": "user", "content": results})
 
@@ -253,13 +310,20 @@ QA_SYSTEM = """You are VayuSense, a co-pilot answering a drone operator's questi
 inspection quadcopter with 2306 brushless motors. Thresholds: NORMAL (batteryTempC < 48, motorTempC < 72, voltageV > 21.4), \
 WARNING (batteryTempC 48-56, motorTempC 72-85, voltageV 20.4-21.4), CRITICAL (batteryTempC > 56, motorTempC > 85, \
 voltageV < 20.4). Answer in at most 3 short sentences of plain English, grounded in the telemetry provided. \
-safeToContinue is true only if the telemetry is NORMAL and nothing in it suggests an emerging fault; when in doubt, \
-set it to false."""
+safeToContinue is the GO/NO-GO call for what the operator asked: false if the plan would likely run into a CRITICAL \
+threshold or the telemetry is already CRITICAL; true if the plan is feasible, including tight-but-feasible plans, \
+in which case put the caveat in the answer. You also get a Monte Carlo failure horizon (48 simulated futures of the \
+next 120 s): compare the time the operator's plan needs (including getting back and landing) against \
+p10MinutesToFailure, the pessimistic time by which 10% of simulations hit a CRITICAL limit. If the plan needs longer \
+than that, it is NO-GO. Null percentiles mean too few simulations failed within 120 s to reach that percentile."""
 
 
 def answer_operator_question(question: str, latest_telemetry: dict[str, Any]) -> dict[str, Any]:
     """Fast plain-English answer from Claude Haiku: { answer, safeToContinue }."""
     client = get_client()
+    # Local single-snapshot horizon: milliseconds, keeps /api/ask fast (no Modal fan-out round trip).
+    horizon = run_local_horizon(latest_telemetry, [], NUM_ROLLOUTS)
+    horizon_view = {k: horizon[k] for k in ("failureProbability", "p10MinutesToFailure", "medianMinutesToFailure", "dominantFailureChannel")}
     response = client.messages.create(
         model=resolve_model(QA_MODEL_PREFERRED, "haiku"),
         max_tokens=2048,
@@ -267,7 +331,11 @@ def answer_operator_question(question: str, latest_telemetry: dict[str, Any]) ->
         messages=[
             {
                 "role": "user",
-                "content": f"Latest telemetry:\n{json.dumps(latest_telemetry)}\n\nOperator question: {question}",
+                "content": (
+                    f"Latest telemetry:\n{json.dumps(latest_telemetry)}\n\n"
+                    f"Failure horizon (120 s lookahead):\n{json.dumps(horizon_view)}\n\n"
+                    f"Operator question: {question}"
+                ),
             }
         ],
         output_config={"effort": "low", "format": {"type": "json_schema", "schema": QA_SCHEMA}},
@@ -293,7 +361,9 @@ if __name__ == "__main__":
     print(f"\n--- diagnose_telemetry ({resolve_model(DIAGNOSIS_MODEL_PREFERRED, 'sonnet')}) ---")
     diagnosis = diagnose_telemetry(tick, history)
     print(json.dumps(diagnosis, indent=2))
-    assert diagnosis["toolsInvoked"], "expected Claude to call at least one tool"
+    assert "simulate_failure_horizon" in diagnosis["toolsInvoked"], "expected the Monte Carlo horizon to run"
 
     print(f"\n--- answer_operator_question ({resolve_model(QA_MODEL_PREFERRED, 'haiku')}) ---")
     print(json.dumps(answer_operator_question("Can I finish the last two inspection waypoints?", tick), indent=2))
+    calm = generate_tick("NORMAL", 10)
+    print(json.dumps(answer_operator_question("Can we finish 3 mins of survey?", calm), indent=2))
