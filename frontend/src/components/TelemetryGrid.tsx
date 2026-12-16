@@ -111,15 +111,17 @@ interface LivePlotProps {
   /** Baseline y-range; widens in `step` increments if data leaves it. */
   domain: [number, number]
   step?: number
+  /** Right margin, room for reference-line labels. */
+  rightMargin?: number
   refs: RefMark[]
 }
 
-function LivePlot({ data, dataKey, label, unit, digits = 1, domain, step = 5, refs }: LivePlotProps) {
+function LivePlot({ data, dataKey, label, unit, digits = 1, domain, step = 5, refs, rightMargin = 64 }: LivePlotProps) {
   return (
     <div className="relative min-h-0 flex-1">
       <div className="absolute inset-0">
     <ResponsiveContainer width="100%" height="100%">
-      <LineChart data={data} margin={{ top: 8, right: 64, bottom: 0, left: -8 }}>
+      <LineChart data={data} margin={{ top: 8, right: rightMargin, bottom: 0, left: -8 }}>
         <CartesianGrid stroke={GRID} strokeDasharray="2 4" vertical={false} />
         <XAxis
           dataKey="timestamp"
@@ -293,6 +295,7 @@ export function TelemetryGrid({ history }: { history: TelemetrySnapshot[] }) {
               digits={2}
               domain={[19, 26]}
               step={1}
+              rightMargin={80}
               refs={[
                 { y: T.voltageV.warning, label: `WARN ${T.voltageV.warning}V`, color: WARN },
                 { y: T.voltageV.critical, label: `CRIT ${T.voltageV.critical}V`, color: CRIT },
