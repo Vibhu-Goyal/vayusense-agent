@@ -7,6 +7,8 @@
  * the snapshot so the UI works immediately offline.
  */
 
+import { API_URL } from './config'
+
 // ---------------------------------------------------------------------------
 // Shared contract types (mirror CLAUDE.md — do not change unilaterally)
 // ---------------------------------------------------------------------------
@@ -40,32 +42,38 @@ export interface TickResult {
 }
 
 // ---------------------------------------------------------------------------
-// Thresholds (single source of truth for charts + status derivation)
+// Thresholds — mirror CLAUDE.md "Rules for step and Thresholds"
+//   Temps:   WARNING at >= warning, CRITICAL at  > critical
+//   Voltage: WARNING at <= warning, CRITICAL at  < critical
+// Single source of truth for charts, per-metric chips and overall status.
 // ---------------------------------------------------------------------------
 
 export const THRESHOLDS = {
   motorTempC: { warning: 72, critical: 85 },
   batteryTempC: { warning: 48, critical: 56 },
-  voltageV: { critical: 21.4, warning: 22.0 },
+  voltageV: { warning: 21.4, critical: 20.4 },
 } as const
 
+type Band = { readonly warning: number; readonly critical: number }
+
+/** Level for a metric where higher is worse (temperatures). */
+export const levelAbove = (v: number | undefined, t: Band): HealthStatus =>
+  v === undefined ? 'NORMAL' : v > t.critical ? 'CRITICAL' : v >= t.warning ? 'WARNING' : 'NORMAL'
+
+/** Level for a metric where lower is worse (pack voltage). */
+export const levelBelow = (v: number | undefined, t: Band): HealthStatus =>
+  v === undefined ? 'NORMAL' : v < t.critical ? 'CRITICAL' : v <= t.warning ? 'WARNING' : 'NORMAL'
+
+const RANK: Record<HealthStatus, number> = { NORMAL: 0, WARNING: 1, CRITICAL: 2 }
+export const statusRank = (s: HealthStatus) => RANK[s]
+
 export function deriveStatus(s: Pick<TelemetrySnapshot, 'motorTempC' | 'batteryTempC' | 'voltageV'>): HealthStatus {
-  const t = THRESHOLDS
-  if (
-    s.motorTempC >= t.motorTempC.critical ||
-    s.batteryTempC >= t.batteryTempC.critical ||
-    s.voltageV <= t.voltageV.critical
-  ) {
-    return 'CRITICAL'
-  }
-  if (
-    s.motorTempC >= t.motorTempC.warning ||
-    s.batteryTempC >= t.batteryTempC.warning ||
-    s.voltageV <= t.voltageV.warning
-  ) {
-    return 'WARNING'
-  }
-  return 'NORMAL'
+  const levels = [
+    levelAbove(s.motorTempC, THRESHOLDS.motorTempC),
+    levelAbove(s.batteryTempC, THRESHOLDS.batteryTempC),
+    levelBelow(s.voltageV, THRESHOLDS.voltageV),
+  ]
+  return levels.reduce((worst, l) => (RANK[l] > RANK[worst] ? l : worst), 'NORMAL' as HealthStatus)
 }
 
 // ---------------------------------------------------------------------------
@@ -159,9 +167,7 @@ const simulator = new DroneSimulator()
 // Public entry point
 // ---------------------------------------------------------------------------
 
-const API_URL: string | undefined = import.meta.env.VITE_API_URL?.replace(/\/+$/, '') || undefined
-
-export const isApiConfigured = Boolean(API_URL)
+export { isApiConfigured } from './config'
 
 export async function fetchTick(req: TickRequest, signal?: AbortSignal): Promise<TickResult> {
   if (API_URL) {

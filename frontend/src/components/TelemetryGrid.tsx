@@ -20,7 +20,13 @@ import {
   type TooltipContentProps,
 } from 'recharts'
 import type { NameType, ValueType } from 'recharts/types/component/DefaultTooltipContent'
-import { THRESHOLDS, type HealthStatus, type TelemetrySnapshot } from '../lib/mockTelemetry'
+import {
+  THRESHOLDS,
+  levelAbove,
+  levelBelow,
+  type HealthStatus,
+  type TelemetrySnapshot,
+} from '../lib/mockTelemetry'
 
 // Chart tokens (dark surface). One series per plot → single blue; thresholds
 // use the reserved status hues and always carry a text label.
@@ -102,12 +108,13 @@ interface LivePlotProps {
   label: string
   unit: string
   digits?: number
+  /** Baseline y-range; widens in `step` increments if data leaves it. */
   domain: [number, number]
+  step?: number
   refs: RefMark[]
-  showXAxis?: boolean
 }
 
-function LivePlot({ data, dataKey, label, unit, digits = 1, domain, refs, showXAxis = true }: LivePlotProps) {
+function LivePlot({ data, dataKey, label, unit, digits = 1, domain, step = 5, refs }: LivePlotProps) {
   return (
     <div className="relative min-h-0 flex-1">
       <div className="absolute inset-0">
@@ -121,10 +128,13 @@ function LivePlot({ data, dataKey, label, unit, digits = 1, domain, refs, showXA
           stroke={GRID}
           tickLine={false}
           minTickGap={40}
-          hide={!showXAxis}
         />
         <YAxis
-          domain={domain}
+          domain={[
+            (dataMin: number) => Math.min(domain[0], Math.floor(dataMin / step) * step),
+            (dataMax: number) => Math.max(domain[1], Math.ceil(dataMax / step) * step),
+          ]}
+          allowDataOverflow
           tick={{ fill: AXIS_TEXT, fontSize: 10, fontFamily: 'var(--font-mono)' }}
           stroke={GRID}
           tickLine={false}
@@ -177,12 +187,14 @@ function LivePlot({ data, dataKey, label, unit, digits = 1, domain, refs, showXA
 // ---------------------------------------------------------------------------
 
 function Card({
+  className = '',
   title,
   icon: Icon,
   level,
   readout,
   children,
 }: {
+  className?: string
   title: string
   icon: LucideIcon
   level: HealthStatus
@@ -192,8 +204,8 @@ function Card({
   const border =
     level === 'CRITICAL' ? 'border-red-500/60' : level === 'WARNING' ? 'border-amber-400/50' : 'border-panel-border'
   return (
-    <section className={`flex min-h-0 flex-col rounded-xl border bg-panel p-4 transition-colors ${border}`}>
-      <div className="mb-3 flex items-start justify-between gap-2">
+    <section className={`flex min-h-0 flex-col rounded-xl border bg-panel p-3 transition-colors ${border} ${className}`}>
+      <div className="mb-2 flex items-start justify-between gap-2">
         <div>
           <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">
             <Icon className="size-4 text-sky-400" />
@@ -212,18 +224,12 @@ function Card({
 // Grid
 // ---------------------------------------------------------------------------
 
-const levelAbove = (v: number | undefined, t: { warning: number; critical: number }): HealthStatus =>
-  v === undefined ? 'NORMAL' : v >= t.critical ? 'CRITICAL' : v >= t.warning ? 'WARNING' : 'NORMAL'
-
-const levelBelow = (v: number | undefined, t: { warning: number; critical: number }): HealthStatus =>
-  v === undefined ? 'NORMAL' : v <= t.critical ? 'CRITICAL' : v <= t.warning ? 'WARNING' : 'NORMAL'
-
 export function TelemetryGrid({ history }: { history: TelemetrySnapshot[] }) {
   const latest = history.at(-1)
   const T = THRESHOLDS
 
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-3 gap-4">
+    <div className="grid min-h-0 flex-1 grid-cols-2 grid-rows-2 gap-3">
       <Card
         title="Motor Temperature"
         icon={Thermometer}
@@ -262,9 +268,10 @@ export function TelemetryGrid({ history }: { history: TelemetrySnapshot[] }) {
         />
       </Card>
 
-      {/* Voltage and current have different units → two stacked plots on a
-          shared time axis rather than a dual-y-axis chart. */}
+      {/* Voltage and current have different units → two plots side by side
+          on the same time window rather than a dual-y-axis chart. */}
       <Card
+        className="col-span-2"
         title="Pack Voltage & Current Draw"
         icon={Zap}
         level={levelBelow(latest?.voltageV, T.voltageV)}
@@ -275,19 +282,28 @@ export function TelemetryGrid({ history }: { history: TelemetrySnapshot[] }) {
           </div>
         }
       >
-        <div className="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Voltage (V)</div>
-                  <LivePlot
-            data={history}
-            dataKey="voltageV"
-            label="Voltage"
-            unit="V"
-            digits={2}
-            domain={[20, 26]}
-            showXAxis={false}
-            refs={[{ y: T.voltageV.critical, label: `MIN ${T.voltageV.critical}V`, color: CRIT }]}
-          />
-        <div className="mt-2 text-[10px] font-semibold uppercase tracking-widest text-slate-500">Current (A)</div>
-                  <LivePlot data={history} dataKey="currentA" label="Current" unit="A" domain={[0, 30]} refs={[]} />
+        <div className="grid min-h-0 flex-1 grid-cols-2 gap-4">
+          <div className="flex min-h-0 flex-col">
+            <div className="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Voltage (V)</div>
+            <LivePlot
+              data={history}
+              dataKey="voltageV"
+              label="Voltage"
+              unit="V"
+              digits={2}
+              domain={[19, 26]}
+              step={1}
+              refs={[
+                { y: T.voltageV.warning, label: `WARN ${T.voltageV.warning}V`, color: WARN },
+                { y: T.voltageV.critical, label: `CRIT ${T.voltageV.critical}V`, color: CRIT },
+              ]}
+            />
+          </div>
+          <div className="flex min-h-0 flex-col">
+            <div className="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Current (A)</div>
+            <LivePlot data={history} dataKey="currentA" label="Current" unit="A" domain={[0, 30]} refs={[]} />
+          </div>
+        </div>
       </Card>
     </div>
   )

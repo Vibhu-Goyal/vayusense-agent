@@ -47,3 +47,23 @@ Response body:
     "checklist": ["Check rotor spin resistance by hand", "Inspect motor bell for debris", "Verify ESC phase resistance"]
   }
 }
+```
+
+### 3. OperatorQuestion (POST `/api/ask`)
+Request body:
+```json
+{
+  "question": "Can we finish 3 mins of survey?",
+  "latestTelemetry": { "timestamp": 1734350400, "flightPhase": "INSPECTION_HOVER", "batteryTempC": 42.1, "motorTempC": 61.4, "voltageV": 22.8, "currentA": 14.5, "status": "NORMAL", "activeFault": null }
+}
+```
+`latestTelemetry` is a full `TelemetrySnapshot` (see §1).
+
+Response body:
+```json
+{
+  "answer": "No. 3 min of survey plus ~2 min to get home needs 5 min, but motor #2 reaches failure in ~1.5 min. Land at the nearest safe spot.",
+  "safeToContinue": false
+}
+```
+Frontend renders `safeToContinue: true` as a **GO** badge and `false` as a **NO-GO** badge next to `answer`. Tight-but-feasible plans should return `true` and put the caveat in `answer`.
