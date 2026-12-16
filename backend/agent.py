@@ -7,7 +7,10 @@ Uses the official Anthropic SDK. Credentials come from ANTHROPIC_API_KEY
 from __future__ import annotations
 
 import json
+import logging
 import random
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any, Callable
 
@@ -16,9 +19,10 @@ import anthropic
 from horizon import run_local_horizon
 from simulator import load_specs
 
-DIAGNOSIS_MODEL_PREFERRED = "claude-sonnet-5-5"
+DIAGNOSIS_MODEL_PREFERRED = "claude-haiku-5-5"  # Sonnet 5.5 rejects forced tool_choice and is slower
+DIAGNOSIS_MAX_TOKENS = 350
 QA_MODEL_PREFERRED = "claude-haiku-5-5"
-MAX_AGENT_TURNS = 8
+MAX_AGENT_TURNS = 3  # normal path is exactly 2
 HISTORY_WINDOW = 12  # most recent snapshots sent to Claude
 NUM_ROLLOUTS = 48
 
@@ -37,6 +41,8 @@ def simulate_failure_horizon(snapshot: dict[str, Any], history: list[dict[str, A
     if _horizon_runner is not None:
         return _horizon_runner(snapshot, num_rollouts=NUM_ROLLOUTS, history=history)
     return run_local_horizon(snapshot, history, NUM_ROLLOUTS)
+
+log = logging.getLogger("vayusense.agent")
 
 PRIORITIES = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 SEVERITIES = ["NORMAL", "WARNING", "CRITICAL"]
@@ -182,25 +188,25 @@ DIAGNOSIS_SCHEMA = {
     "additionalProperties": False,
 }
 
-DIAGNOSIS_SYSTEM = """You are VayuSense, a predictive-maintenance engineer for small commercial drone operators \
-(survey, inspection, delivery). You watch live telemetry from a 6S LiPo inspection quadcopter with 2306 brushless motors.
+DIAGNOSIS_SYSTEM = """You are VayuSense, a predictive-maintenance engineer for small commercial drone operators. \
+You watch live telemetry from a 6S LiPo inspection quadcopter with 2306 brushless motors.
 
-For every request:
-1. Call get_component_specs for each component relevant to the readings (usually both battery and motor) and compare \
-the telemetry against those thresholds. Use the recent history to judge trend and rate of change, not just the latest value.
-2. Decide severity using the contract thresholds: NORMAL (batteryTempC < 48, motorTempC < 72, voltageV > 21.4), \
-WARNING (batteryTempC 48-56, motorTempC 72-85, voltageV 20.4-21.4), CRITICAL (batteryTempC > 56, motorTempC > 85, \
-voltageV < 20.4). Use the worst channel. Rising current at constant hover with rising motor temperature points to \
-mechanical drag (bearing wear, debris); rising battery temperature with collapsing voltage points to a degrading cell.
-3. If severity is WARNING or CRITICAL, call simulate_failure_horizon exactly once, and call \
-create_maintenance_ticket exactly once (priority HIGH for WARNING, CRITICAL for CRITICAL unless the trend justifies \
-otherwise). These two calls are independent, so make them in the same turn.
-4. Finish with the diagnosis JSON. Write for a pilot, not an engineer: a short headline, a 1-2 sentence plain-English \
-explanation, a concrete recommended action with a time window. When you ran simulate_failure_horizon, the explanation \
-must cite its empirical result in plain words (e.g. "In 48 simulated flights, 46 hit the 85°C limit, typically within \
-about 40 seconds"), and estimatedMinutesToFailure must be its medianMinutesToFailure (or p10MinutesToFailure if the \
-median is null; null if both are null). Without a simulation, extrapolate the trend from the history (ticks are \
-1 second apart), or use null when NORMAL with no adverse trend."""
+Severity thresholds (worst channel wins): NORMAL (batteryTempC < 48, motorTempC < 72, voltageV > 21.4); \
+WARNING (batteryTempC 48-56, motorTempC 72-85, voltageV 20.4-21.4); CRITICAL (batteryTempC > 56, motorTempC > 85, \
+voltageV < 20.4). Rising current plus rising motor temperature means mechanical drag (bearing wear, debris); rising \
+battery temperature plus collapsing voltage means a degrading cell.
+
+Turn 1 - if the snapshot status is WARNING or CRITICAL, call ALL THREE tools together in your very first response, \
+in parallel: get_component_specs (for the faulty component: "motor" or "battery"), simulate_failure_horizon, and \
+create_maintenance_ticket (priority HIGH if status is WARNING, CRITICAL if status is CRITICAL). If the status is \
+NORMAL, call only get_component_specs for the component trending worst.
+
+Turn 2 - reply with the diagnosis JSON only. Be terse: headline under 10 words; plainEnglishExplanation, \
+recommendedAction each ONE sentence under 30 words, written for a pilot. The explanation must cite the simulation in \
+plain words (e.g. "46 of 48 simulated flights hit the 85°C limit, typically within 40 seconds"). \
+estimatedMinutesToFailure = medianMinutesToFailure, else p10MinutesToFailure, else null."""
+
+FORCED_TOOLS = ("get_component_specs", "simulate_failure_horizon", "create_maintenance_ticket")
 
 
 def _run_tool(name: str, args: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, bool]:
@@ -213,19 +219,28 @@ def _run_tool(name: str, args: dict[str, Any], ctx: dict[str, Any]) -> tuple[str
         return f"{type(e).__name__}: {e}", True
 
 
+def _compact(s: dict[str, Any]) -> list[Any]:
+    return [s["batteryTempC"], s["motorTempC"], s["voltageV"], s["currentA"], s["status"]]
+
+
 def diagnose_telemetry(snapshot: dict[str, Any], recent_history: list[dict[str, Any]]) -> dict[str, Any]:
-    """Run the Claude tool-use loop and return an AgentDiagnosis dict (see CLAUDE.md)."""
+    """Two-turn Claude tool-use loop returning an AgentDiagnosis dict (see CLAUDE.md).
+
+    Turn 1 forces tool use and Claude calls all three tools in parallel; we execute them
+    concurrently (the Modal fan-out dominates). Turn 2 forbids tools, so it must be the final JSON.
+    """
     client = get_client()
-    model = resolve_model(DIAGNOSIS_MODEL_PREFERRED, "sonnet")
+    model = resolve_model(DIAGNOSIS_MODEL_PREFERRED, "haiku")
+    faulted = snapshot.get("status") != "NORMAL"
 
     history = recent_history[-HISTORY_WINDOW:]
     messages: list[dict[str, Any]] = [
         {
             "role": "user",
             "content": (
-                f"Latest telemetry snapshot:\n{json.dumps(snapshot)}\n\n"
-                f"Recent history (oldest first, 1 s apart, {len(history)} ticks):\n{json.dumps(history)}\n\n"
-                "Diagnose the aircraft's condition."
+                f"Latest snapshot:\n{json.dumps(snapshot)}\n\n"
+                f"Recent history, oldest first, 1 s apart, as [batteryTempC, motorTempC, voltageV, currentA, status]:\n"
+                f"{json.dumps([_compact(h) for h in history])}"
             ),
         }
     ]
@@ -234,42 +249,33 @@ def diagnose_telemetry(snapshot: dict[str, Any], recent_history: list[dict[str, 
     tools_invoked: list[str] = []
     ticket: dict[str, Any] | None = None
     horizon: dict[str, Any] | None = None
-    nudged = False
+    tool_choice: dict[str, Any] = {"type": "any"} if faulted else {"type": "auto"}
 
-    for _ in range(MAX_AGENT_TURNS):
-        response = client.beta.messages.create(
+    for turn in range(1, MAX_AGENT_TURNS + 1):
+        t0 = time.perf_counter()
+        response = client.messages.create(
             model=model,
-            max_tokens=16000,
+            max_tokens=DIAGNOSIS_MAX_TOKENS,
             system=DIAGNOSIS_SYSTEM,
             tools=TOOLS,
+            tool_choice=tool_choice,
             messages=messages,
-            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": DIAGNOSIS_SCHEMA}},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",  # on a safety-classifier refusal, retry on a fallback model server-side
+            thinking={"type": "disabled"},  # forced tool_choice requires thinking off; also the big latency win
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": DIAGNOSIS_SCHEMA}},
         )
+        log.info("diagnose turn %d: %.2fs model=%s stop=%s", turn, time.perf_counter() - t0, model, response.stop_reason)
 
         if response.stop_reason == "refusal":
             raise RuntimeError("Claude declined to diagnose this telemetry (stop_reason=refusal)")
         if response.stop_reason == "max_tokens":
-            raise RuntimeError("Diagnosis hit max_tokens before finishing")
+            raise RuntimeError(f"Diagnosis hit max_tokens={DIAGNOSIS_MAX_TOKENS} on turn {turn}")
 
         tool_uses = [b for b in response.content if b.type == "tool_use"]
-        if response.stop_reason != "tool_use" or not tool_uses:
+        if not tool_uses:
             text = next((b.text for b in response.content if b.type == "text"), None)
             if text is None:
                 raise RuntimeError(f"No diagnosis text returned (stop_reason={response.stop_reason})")
             diagnosis = json.loads(text)
-            needs_horizon = snapshot.get("status") != "NORMAL" or diagnosis["severity"] != "NORMAL"
-            if needs_horizon and horizon is None and not nudged:
-                # Every WARNING/CRITICAL diagnosis must be grounded in the Monte Carlo horizon.
-                nudged = True
-                messages.append({"role": "assistant", "content": response.content})
-                messages.append({
-                    "role": "user",
-                    "content": "This is a WARNING/CRITICAL case: call simulate_failure_horizon (and "
-                    "create_maintenance_ticket if you haven't), then give the final diagnosis citing the result.",
-                })
-                continue
             if horizon is not None:
                 empirical = horizon.get("medianMinutesToFailure") or horizon.get("p10MinutesToFailure")
                 if empirical is not None:
@@ -278,18 +284,26 @@ def diagnose_telemetry(snapshot: dict[str, Any], recent_history: list[dict[str, 
             diagnosis["ticket"] = ticket
             return diagnosis
 
-        messages.append({"role": "assistant", "content": response.content})
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=len(tool_uses)) as pool:
+            outputs = list(pool.map(lambda b: _run_tool(b.name, b.input, ctx), tool_uses))
+        log.info("diagnose tools %s: %.2fs", [b.name for b in tool_uses], time.perf_counter() - t0)
+
         results = []
-        for block in tool_uses:
+        for block, (content, is_error) in zip(tool_uses, outputs):
             if block.name not in tools_invoked:  # unique names, in first-call order
                 tools_invoked.append(block.name)
-            content, is_error = _run_tool(block.name, block.input, ctx)
             if not is_error and block.name == "create_maintenance_ticket":
                 ticket = json.loads(content)
             if not is_error and block.name == "simulate_failure_horizon":
                 horizon = json.loads(content)
             results.append({"type": "tool_result", "tool_use_id": block.id, "content": content, "is_error": is_error})
+        messages.append({"role": "assistant", "content": response.content})
         messages.append({"role": "user", "content": results})
+
+        # If Claude skipped a required tool, allow one more tool turn; otherwise force the final answer.
+        missing = faulted and any(t not in tools_invoked for t in FORCED_TOOLS)
+        tool_choice = {"type": "auto"} if missing and turn == 1 else {"type": "none"}
 
     raise RuntimeError(f"Agent did not finish within {MAX_AGENT_TURNS} turns")
 
@@ -358,8 +372,13 @@ if __name__ == "__main__":
     print("Input tick:", json.dumps(tick))
     assert tick["status"] == "WARNING", tick
 
-    print(f"\n--- diagnose_telemetry ({resolve_model(DIAGNOSIS_MODEL_PREFERRED, 'sonnet')}) ---")
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
+    resolve_model(DIAGNOSIS_MODEL_PREFERRED, "haiku")  # warm the model cache so timings are steady-state
+    print(f"\n--- diagnose_telemetry ({resolve_model(DIAGNOSIS_MODEL_PREFERRED, 'haiku')}) ---")
+    t0 = time.perf_counter()
     diagnosis = diagnose_telemetry(tick, history)
+    print(f"total {time.perf_counter() - t0:.2f}s")
     print(json.dumps(diagnosis, indent=2))
     assert "simulate_failure_horizon" in diagnosis["toolsInvoked"], "expected the Monte Carlo horizon to run"
 

@@ -10,6 +10,8 @@ Requires a Modal secret named "anthropic-secret" containing ANTHROPIC_API_KEY:
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
 from typing import Any, Literal
 
@@ -41,10 +43,17 @@ FaultMode = Literal["NORMAL", "MOTOR_BEARING_DRAG", "BATTERY_THERMAL_SAG"]
 # --------------------------------------------------------------------------- Monte Carlo fan-out
 
 
-@app.function(cpu=1.0, timeout=60, scaledown_window=300)
+# min_containers=1 keeps one rollout worker always warm so a fault injection never waits on a cold start.
+@app.function(cpu=1.0, timeout=60, scaledown_window=300, min_containers=1)
 def run_monte_carlo_rollout(params: dict) -> dict:
     """One 120-step randomized rollout from the live snapshot (runs in its own Modal container)."""
     return simulate_rollout(params)
+
+
+# If the fan-out stalls (e.g. inputs routed to a container that is still cold-starting), recompute
+# in-process. Rollouts are seeded, so the local result is identical to what Modal would return.
+HORIZON_DEADLINE_S = 2.5
+_fanout_pool = ThreadPoolExecutor(max_workers=8)
 
 
 def run_parallel_horizon(
@@ -56,7 +65,11 @@ def run_parallel_horizon(
     if modal.is_local():
         results, backend = [simulate_rollout(p) for p in params], "local"
     else:
-        results, backend = list(run_monte_carlo_rollout.map(params)), "modal"
+        future = _fanout_pool.submit(lambda: list(run_monte_carlo_rollout.map(params)))
+        try:
+            results, backend = future.result(timeout=HORIZON_DEADLINE_S), "modal"
+        except FuturesTimeout:
+            results, backend = [simulate_rollout(p) for p in params], "local-fallback"
     return summarize(results, time.perf_counter() - start, backend)
 
 
@@ -163,4 +176,8 @@ def ask(req: AskRequest) -> dict[str, Any]:
 @modal.concurrent(max_inputs=50)
 @modal.asgi_app()
 def fastapi_app() -> FastAPI:
+    # Runs once per container start: resolve model IDs (models.list) and open the HTTPS
+    # connection now, so the first /api/diagnose after a cold start doesn't pay for it.
+    agent.resolve_model(agent.DIAGNOSIS_MODEL_PREFERRED, "haiku")
+    agent.resolve_model(agent.QA_MODEL_PREFERRED, "haiku")
     return web_app
